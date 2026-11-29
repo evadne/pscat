@@ -120,7 +120,10 @@ fn pdfmark(it: &mut Interp) -> Result<(), PsError> {
         .position(|o| matches!(o.value, Value::Mark))
         .ok_or(PsError::UnmatchedMark)?;
     let len = it.ostack.len();
-    if let Some(pdf) = it.gfx.pdf_mut() {
+    // The EPS guest exports artwork only. Consume Distiller marks as a screen device does.
+    if !cfg!(all(target_arch = "wasm32", feature = "eps-guest"))
+        && let Some(pdf) = it.gfx.pdf_mut()
+    {
         let operands: Vec<Object> = it.ostack[len - depth..].to_vec();
         match apply(pdf, &operands) {
             Ok(()) | Err(Skip::Ignore) => {}
