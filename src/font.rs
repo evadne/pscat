@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use owned_ttf_parser::{AsFaceRef, OwnedFace};
 use ttf_parser::{Face, GlyphId};
 
 use crate::encodings;
@@ -663,30 +664,96 @@ pub(crate) fn register_font_bytes(name: &str, data: Vec<u8>) -> Result<i64, Stri
     register_face(name.to_string(), data).ok_or_else(|| format!("{name}: cannot parse the font"))
 }
 
-/// A Type 42 EPS carries the TrueType tables in sfnts strings and the
-/// glyph indices separately in CharStrings. The Wasm caller owns the
-/// catalogue lifetime by discarding the instance after each document.
-#[cfg(all(target_arch = "wasm32", feature = "eps-guest"))]
-pub(crate) fn eps_type42(d: &Dict) -> Result<i64, PsError> {
-    let Some(Value::Array(parts)) = d.get("sfnts").map(|v| v.value) else {
-        return Err(PsError::InvalidFont);
-    };
-    let mut data = Vec::new();
-    for i in 0..parts.len() {
-        let Some(Value::String(part)) = parts.get(i).map(|v| v.value) else {
+/// Interpreter-local faces. Dictionaries and saved graphics states carry
+/// only FIDs, so a cycle in a PostScript object cannot keep these bytes alive.
+#[derive(Default)]
+pub(crate) struct DocumentFonts {
+    // Increasing serials keep this sorted even when restore truncates it.
+    faces: Vec<(i64, Rc<OwnedFace>)>,
+    serial: i64,
+}
+
+impl DocumentFonts {
+    pub(crate) fn len(&self) -> usize {
+        self.faces.len()
+    }
+
+    pub(crate) fn restore(&mut self, count: usize) {
+        self.faces.truncate(count);
+    }
+
+    pub(crate) fn get(&self, fid: i64) -> Option<&Rc<OwnedFace>> {
+        if fid >= FID_NONE {
+            return None;
+        }
+        let serial = fid.checked_neg()?;
+        let i = self
+            .faces
+            .binary_search_by_key(&serial, |(id, _)| *id)
+            .ok()?;
+        Some(&self.faces[i].1)
+    }
+
+    pub(crate) fn define(
+        &mut self,
+        d: &Dict,
+        probe: &crate::limits::LimitProbe,
+        work: &mut u64,
+    ) -> Result<i64, PsError> {
+        let Some(Value::Array(parts)) = d.get("sfnts").map(|v| v.value) else {
             return Err(PsError::InvalidFont);
         };
-        let bytes = part.borrow_bytes();
-        // Adobe TN 5012: the odd final byte pads the string, not the font.
-        let len = bytes.len() & !1;
-        if len > (16 * 1024 * 1024) - data.len() {
-            return Err(PsError::Limitcheck);
+        if !matches!(d.get("CharStrings").map(|o| o.value), Some(Value::Dict(_))) {
+            return Err(PsError::InvalidFont);
         }
-        data.extend_from_slice(&bytes[..len]);
+        let part = |i| match parts.get(i).map(|v| v.value) {
+            Some(Value::String(s)) => Ok(s),
+            _ => Err(PsError::InvalidFont),
+        };
+        let mut total: usize = 0;
+        for i in 0..parts.len() {
+            *work += 1;
+            if i % 256 == 0 {
+                probe.check(*work)?;
+            }
+            // Adobe TN 5012: an odd length includes a trailing pad byte.
+            let len = part(i)?.len() & !1;
+            if len > 16 * 1024 * 1024 - total {
+                return Err(PsError::Limitcheck);
+            }
+            total += len;
+        }
+        let copy_steps = total.div_ceil(1024) as u64;
+        probe.check(*work + copy_steps)?;
+        probe.check_alloc(total)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(total)
+            .map_err(|_| PsError::MemoryExceeded)?;
+        for i in 0..parts.len() {
+            let string = part(i)?;
+            let bytes = string.borrow_bytes();
+            data.extend_from_slice(&bytes[..bytes.len() & !1]);
+        }
+        *work += copy_steps;
+        // A Type 42 sfnts array describes a single face, not a collection.
+        if data.starts_with(b"ttcf") {
+            return Err(PsError::InvalidFont);
+        }
+        let face = crate::guard::catch(|| OwnedFace::from_vec(data, 0))
+            .and_then(Result::ok)
+            .ok_or(PsError::InvalidFont)?;
+        // -1 is the procedural-font sentinel. IDs are never reissued:
+        // a PDF subset may outlive the binding that supplied its glyphs.
+        let serial = self
+            .serial
+            .max(1)
+            .checked_add(1)
+            .ok_or(PsError::Limitcheck)?;
+        probe.check(*work)?;
+        self.faces.push((serial, Rc::new(face)));
+        self.serial = serial;
+        Ok(-serial)
     }
-    let index = CATALOG.read().map_err(|_| PsError::InvalidFont)?.len();
-    let name = format!("EmbeddedType42-{index}");
-    register_face(name, Box::leak(data.into_boxed_slice())).ok_or(PsError::InvalidFont)
 }
 
 /// `Face::parse` for bytes we did not ship (a found font file, `addFont`).
@@ -1642,7 +1709,7 @@ fn paint_resolved_glyph_limited(
             // Spaces included: an empty outline still places a character,
             // which is what keeps the words apart when the text is copied.
             // `paint_glyph` decides per recorder whether it takes the text.
-            gfx.paint_glyph(&sink.path, Some(&g), built, probe, work)?;
+            gfx.paint_glyph(&sink.path, &g, face, built, probe, work)?;
         } else if !sink.path.is_empty() {
             match mode {
                 ShowMode::Paint => gfx.fill_path_direct(&sink.path, probe, work)?,
@@ -1693,35 +1760,23 @@ fn glyph_text(
     }
 }
 
-/// The face behind `fid`, for the PDF font writer (#1193).
-pub(crate) fn pdf_face(fid: i64) -> Option<&'static Face<'static>> {
-    face_for(fid).ok()
-}
-
-/// The face behind `fid` and the name its embedded subset goes by (#1193):
-/// the face's own PostScript name for the built-in faces
-/// (`LiberationSans`, not the `Helvetica` it stands in for), the catalog's
-/// `FontName` for the rest (for the pinned variable faces that is the
-/// file stem, since their name table names the Thin master).
-pub(crate) fn embed_face(fid: i64) -> Option<(&'static Face<'static>, String)> {
-    let face = face_for(fid).ok()?;
-    let idx = usize::try_from(fid).ok()?;
-    let name = match BUILTINS.get(idx) {
-        // The first entry may be a Mac-platform one `to_string` cannot read.
-        Some(b) => crate::guard::catch(|| {
-            face.names()
-                .into_iter()
-                .filter(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
-                .find_map(|n| n.to_string())
-        })
-        .flatten()
-        .unwrap_or_else(|| b.ps_name.to_string()),
-        None => {
-            let cat = CATALOG.read().ok()?;
-            cat.get(idx - BUILTINS.len())?.ps_name.clone()
-        }
-    };
-    Some((face, name))
+/// The name to record with an embedded PDF subset on its first glyph.
+pub(crate) fn pdf_face_name(fid: i64, face: &Face) -> String {
+    if let Ok(i) = usize::try_from(fid)
+        && let Some(idx) = i.checked_sub(BUILTINS.len())
+        && let Some(entry) = CATALOG.read().unwrap().get(idx)
+    {
+        return entry.ps_name.clone();
+    }
+    crate::guard::catch(|| {
+        face.names()
+            .into_iter()
+            .filter(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+            .find_map(|n| n.to_string())
+    })
+    .flatten()
+    .filter(|n| !n.is_empty())
+    .unwrap_or_else(|| builtin_ps_name(fid).unwrap_or("EmbeddedType42").to_string())
 }
 
 /// The glyph whose advance a missing glyph takes on face `fid` (#1115).
@@ -1758,10 +1813,12 @@ fn outline_glyph(
     probe: &crate::limits::LimitProbe,
     work: &mut u64,
 ) -> Result<(f64, f64), PsError> {
-    let face = face_for(fs.fid)?;
-    let (gid, matrix) = if cfg!(all(target_arch = "wasm32", feature = "eps-guest"))
-        && fs.dict.borrow().get("sfnts").is_some()
-    {
+    let embedded = gfx.document_fonts.get(fs.fid).cloned();
+    let face = match &embedded {
+        Some(font) => font.as_face_ref(),
+        None => face_for(fs.fid)?,
+    };
+    let (gid, matrix) = if embedded.is_some() {
         let Some(Value::Dict(names)) = fs.dict.borrow().get("CharStrings").map(|v| v.value) else {
             return Err(PsError::InvalidFont);
         };
@@ -2051,7 +2108,7 @@ fn current_unicode_mode(gfx: &Gfx) -> Result<bool, PsError> {
     Ok(if fs.fid >= 0 {
         is_unicode_font(fs.fid)
     } else {
-        is_unicode_type3(&fs.dict)
+        fs.fid == FID_NONE && is_unicode_type3(&fs.dict)
     })
 }
 
@@ -2303,7 +2360,7 @@ impl ShowCtx {
         let unicode = if fs.fid >= 0 {
             is_unicode_font(fs.fid)
         } else {
-            is_unicode_type3(&fs.dict)
+            fs.fid == FID_NONE && is_unicode_type3(&fs.dict)
         };
         let Some((code, len)) = decode_one(&self.text, self.pos, unicode) else {
             return Ok(match self.mode {
@@ -2319,7 +2376,7 @@ impl ShowCtx {
         // placeholder code is 0 (only ashow/widthshow extras read codes).
         let glyph = self.glyph.clone();
         let code = if glyph.is_some() { 0 } else { code };
-        if fs.fid >= 0 {
+        if fs.fid != FID_NONE {
             let adv = match &glyph {
                 Some(name) => outline_glyph(
                     gfx,
