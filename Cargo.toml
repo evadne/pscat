@@ -54,6 +54,8 @@ include = [
 # `cargo rustc --crate-type cdylib`.
 
 [features]
+# One EPS per disposable Wasm instance. The font catalogue lives for the job.
+eps-guest = []
 # `window` is the live window (`pscat file.ps`, `--interactive`, `--spool`).
 # It is on by default, so `cargo install pscat` gets the full CLI. A library
 # user who only renders to PNG/SVG/PDF writes

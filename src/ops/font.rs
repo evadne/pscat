@@ -149,6 +149,12 @@ pub(crate) fn definefont(it: &mut Interp) -> Result<(), PsError> {
         } else {
             font::face_entry_fid(&d.borrow()).unwrap_or(font::SUBSTITUTE)
         };
+        #[cfg(all(target_arch = "wasm32", feature = "eps-guest"))]
+        let fid = if font_type == Some(42) && d.borrow().get("sfnts").is_some() {
+            font::eps_type42(&d.borrow())?
+        } else {
+            fid
+        };
         it.journal_dict(d);
         d.borrow_mut().put("FID".into(), Object::int(fid));
     }

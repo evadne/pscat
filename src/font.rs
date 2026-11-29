@@ -663,6 +663,32 @@ pub(crate) fn register_font_bytes(name: &str, data: Vec<u8>) -> Result<i64, Stri
     register_face(name.to_string(), data).ok_or_else(|| format!("{name}: cannot parse the font"))
 }
 
+/// A Type 42 EPS carries the TrueType tables in sfnts strings and the
+/// glyph indices separately in CharStrings. The Wasm caller owns the
+/// catalogue lifetime by discarding the instance after each document.
+#[cfg(all(target_arch = "wasm32", feature = "eps-guest"))]
+pub(crate) fn eps_type42(d: &Dict) -> Result<i64, PsError> {
+    let Some(Value::Array(parts)) = d.get("sfnts").map(|v| v.value) else {
+        return Err(PsError::InvalidFont);
+    };
+    let mut data = Vec::new();
+    for i in 0..parts.len() {
+        let Some(Value::String(part)) = parts.get(i).map(|v| v.value) else {
+            return Err(PsError::InvalidFont);
+        };
+        let bytes = part.borrow_bytes();
+        // Adobe TN 5012: the odd final byte pads the string, not the font.
+        let len = bytes.len() & !1;
+        if len > (16 * 1024 * 1024) - data.len() {
+            return Err(PsError::Limitcheck);
+        }
+        data.extend_from_slice(&bytes[..len]);
+    }
+    let index = CATALOG.read().map_err(|_| PsError::InvalidFont)?.len();
+    let name = format!("EmbeddedType42-{index}");
+    register_face(name, Box::leak(data.into_boxed_slice())).ok_or(PsError::InvalidFont)
+}
+
 /// `Face::parse` for bytes we did not ship (a found font file, `addFont`).
 ///
 /// A collection (`ttcf`) header that claims more offsets than the file has
@@ -1733,7 +1759,32 @@ fn outline_glyph(
     work: &mut u64,
 ) -> Result<(f64, f64), PsError> {
     let face = face_for(fs.fid)?;
-    let gid = resolve_glyph(face, name);
+    let (gid, matrix) = if cfg!(all(target_arch = "wasm32", feature = "eps-guest"))
+        && fs.dict.borrow().get("sfnts").is_some()
+    {
+        let Some(Value::Dict(names)) = fs.dict.borrow().get("CharStrings").map(|v| v.value) else {
+            return Err(PsError::InvalidFont);
+        };
+        let entry = names
+            .borrow()
+            .get(name)
+            .or_else(|| names.borrow().get(".notdef"));
+        let Some(Value::Integer(index)) = entry.map(|v| v.value) else {
+            return Err(PsError::InvalidFont);
+        };
+        let index = u16::try_from(index).map_err(|_| PsError::InvalidFont)?;
+        if index >= face.number_of_glyphs() {
+            return Err(PsError::InvalidFont);
+        }
+        // A Type 42 matrix maps em units. The shared painter takes 1000-unit glyphs.
+        let mut matrix = fs.matrix;
+        for x in &mut matrix[..4] {
+            *x /= 1000.0;
+        }
+        (Some(GlyphId(index)), matrix)
+    } else {
+        (resolve_glyph(face, name), fs.matrix)
+    };
     let text = symbolic_text_char(gfx, fs.fid, name)
         .or_else(|| encodings::name_to_char(name))
         .map(|c| (fs.fid, c));
@@ -1744,7 +1795,7 @@ fn outline_glyph(
         GlyphId(0)
     };
     paint_resolved_glyph_limited(
-        gfx, face, fs.matrix, gid, mode, pen, text, missing, probe, work,
+        gfx, face, matrix, gid, mode, pen, text, missing, probe, work,
     )
 }
 
